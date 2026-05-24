@@ -32,9 +32,12 @@ from ..schemas import Schemas
 from .common import (
     KeyVerificationAcceptMixin,
     KeyVerificationCancelMixin,
+    KeyVerificationDoneMixin,
     KeyVerificationEventMixin,
     KeyVerificationKeyMixin,
     KeyVerificationMacMixin,
+    KeyVerificationReadyMixin,
+    KeyVerificationRequestMixin,
     KeyVerificationStartMixin,
 )
 from .misc import BadEventType, logger, verify
@@ -79,6 +82,10 @@ class ToDeviceEvent:
 
         if event_dict["type"] == "m.room.encrypted":
             return ToDeviceEvent.parse_encrypted_event(event_dict)
+        elif event_dict["type"] == "m.key.verification.request":
+            return KeyVerificationRequest.from_dict(event_dict)
+        elif event_dict["type"] == "m.key.verification.ready":
+            return KeyVerificationReady.from_dict(event_dict)
         elif event_dict["type"] == "m.key.verification.start":
             return KeyVerificationStart.from_dict(event_dict)
         elif event_dict["type"] == "m.key.verification.accept":
@@ -87,6 +94,8 @@ class ToDeviceEvent:
             return KeyVerificationKey.from_dict(event_dict)
         elif event_dict["type"] == "m.key.verification.mac":
             return KeyVerificationMac.from_dict(event_dict)
+        elif event_dict["type"] == "m.key.verification.done":
+            return KeyVerificationDone.from_dict(event_dict)
         elif event_dict["type"] == "m.key.verification.cancel":
             return KeyVerificationCancel.from_dict(event_dict)
         elif event_dict["type"] == "m.room_key_request":
@@ -219,6 +228,84 @@ class KeyVerificationEvent(KeyVerificationEventMixin, ToDeviceEvent):
             process. Must be unique with respect to the devices involved.
 
     """
+
+
+@dataclass
+class KeyVerificationRequest(KeyVerificationRequestMixin, KeyVerificationEvent):
+    """Event proposing a SAS key verification process (modern flow).
+
+    The modern verification flow begins with a ``m.key.verification.request``
+    instead of going straight to ``m.key.verification.start``. The receiver
+    is expected to reply with ``m.key.verification.ready`` listing the
+    methods it supports; the initiator then follows up with
+    ``m.key.verification.start``.
+
+    Attributes:
+        from_device (str): The device ID which is initiating the process.
+        methods (list): The verification methods the sending device supports.
+        timestamp (int): The unix epoch millisecond timestamp of the request.
+
+    """
+
+    @classmethod
+    @verify(Schemas.key_verification_request)
+    def from_dict(cls, parsed_dict):
+        content = parsed_dict["content"]
+        return cls(
+            parsed_dict,
+            parsed_dict["sender"],
+            content["transaction_id"],
+            content["from_device"],
+            content["methods"],
+            content["timestamp"],
+        )
+
+
+@dataclass
+class KeyVerificationReady(KeyVerificationReadyMixin, KeyVerificationEvent):
+    """Event accepting a SAS verification request (modern flow).
+
+    Sent by the responder in reply to a ``m.key.verification.request``,
+    announcing the subset of proposed methods it supports.
+
+    Attributes:
+        from_device (str): The device ID which is responding to the request.
+        methods (list): The verification methods the responder supports.
+
+    """
+
+    @classmethod
+    @verify(Schemas.key_verification_ready)
+    def from_dict(cls, parsed_dict):
+        content = parsed_dict["content"]
+        return cls(
+            parsed_dict,
+            parsed_dict["sender"],
+            content["transaction_id"],
+            content["from_device"],
+            content["methods"],
+        )
+
+
+@dataclass
+class KeyVerificationDone(KeyVerificationDoneMixin, KeyVerificationEvent):
+    """Event signaling a successful key verification (modern flow).
+
+    Both devices send this once the SAS exchange has been confirmed; the
+    flow is not considered complete by modern Element clients until both
+    "done" events have been exchanged.
+
+    """
+
+    @classmethod
+    @verify(Schemas.key_verification_done)
+    def from_dict(cls, parsed_dict):
+        content = parsed_dict["content"]
+        return cls(
+            parsed_dict,
+            parsed_dict["sender"],
+            content["transaction_id"],
+        )
 
 
 @dataclass

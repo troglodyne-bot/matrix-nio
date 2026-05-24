@@ -24,7 +24,11 @@ import olm
 
 from ..api import Api
 from ..event_builders import ToDeviceMessage
-from ..events import KeyVerificationEvent, KeyVerificationStart
+from ..events import (
+    KeyVerificationEvent,
+    KeyVerificationRequest,
+    KeyVerificationStart,
+)
 from ..exceptions import LocalProtocolError
 from .device import OlmDevice
 
@@ -41,6 +45,7 @@ class SasState(Enum):
     key_received = 3
     mac_received = 4
     canceled = 5
+    requested = 6
 
 
 class Sas(olm.Sas):
@@ -79,9 +84,15 @@ class Sas(olm.Sas):
     _key_agreement_v2 = "curve25519-hkdf-sha256"
     _key_agreeemnt_protocols = [_key_agreement_v1, _key_agreement_v2]
     _hash_v1 = "sha256"
+    # MAC methods, ordered by preference (most-preferred first). The
+    # ``hkdf-hmac-sha256.v2`` variant is the MSC3783 fixed-base64
+    # algorithm — the original ``hkdf-hmac-sha256`` (libolm's
+    # calculate_mac) double-base64-encodes the HMAC output and modern
+    # Element clients reject the resulting MAC.
+    _mac_fixed = "hkdf-hmac-sha256.v2"
     _mac_normal = "hkdf-hmac-sha256"
     _mac_old = "hmac-sha256"
-    _mac_v1 = [_mac_normal, _mac_old]
+    _mac_v1 = [_mac_fixed, _mac_normal, _mac_old]
     _strings_v1 = ["emoji", "decimal"]
 
     _user_cancel_error = ("m.user", "Canceled by user")
@@ -254,15 +265,107 @@ class Sas(olm.Sas):
                 and Sas._key_agreement_v2 not in event.key_agreement_protocols
             )
             or Sas._hash_v1 not in event.hashes
-            or (
-                Sas._mac_normal not in event.message_authentication_codes
-                and Sas._mac_old not in event.message_authentication_codes
+            or not any(
+                mac in event.message_authentication_codes for mac in Sas._mac_v1
             )
             or (
                 "emoji" not in event.short_authentication_string
                 and "decimal" not in event.short_authentication_string
             )
         ):
+            obj.state = SasState.canceled
+            obj.cancel_code, obj.cancel_reason = obj._unknown_method_error
+
+        return obj
+
+    def absorb_key_verification_start(
+        self, event: KeyVerificationStart
+    ) -> None:
+        """Transition an outstanding requested SAS to ``started``.
+
+        In the modern flow the initiator sends ``m.key.verification.start``
+        after we've replied with ``ready``. The transaction id of that
+        start matches the one in the original request, so olm_machine
+        looks up the existing requested-state SAS and folds the start
+        event's commitment / parameters into it (instead of throwing
+        away the SAS and creating a new one).
+
+        """
+        if self.state != SasState.requested:
+            raise LocalProtocolError(
+                "Can only absorb a start event into a SAS that's "
+                "waiting for one (requested state)."
+            )
+
+        self.state = SasState.started
+
+        string_content = Api.to_canonical_json(event.source["content"])
+        self.commitment = olm.sha256(self.pubkey + string_content)
+        self.key_agreement_protocols = event.key_agreement_protocols
+        self.short_auth_string = event.short_authentication_string
+        self.mac_methods = event.message_authentication_codes
+
+        if (
+            Sas._sas_method_v1 != event.method
+            or (
+                Sas._key_agreement_v1 not in event.key_agreement_protocols
+                and Sas._key_agreement_v2 not in event.key_agreement_protocols
+            )
+            or Sas._hash_v1 not in event.hashes
+            or not any(
+                mac in event.message_authentication_codes for mac in Sas._mac_v1
+            )
+            or (
+                "emoji" not in event.short_authentication_string
+                and "decimal" not in event.short_authentication_string
+            )
+        ):
+            self.state = SasState.canceled
+            self.cancel_code, self.cancel_reason = self._unknown_method_error
+
+    @classmethod
+    def from_key_verification_request(
+        cls,
+        own_user: str,
+        own_device: str,
+        own_fp_key: str,
+        other_olm_device: OlmDevice,
+        event: KeyVerificationRequest,
+    ) -> Sas:
+        """Create a SAS object from a KeyVerificationRequest event.
+
+        Used to participate in the modern verification flow, where the
+        initiator first sends ``m.key.verification.request`` and waits
+        for a ``m.key.verification.ready`` reply before sending the
+        ``m.key.verification.start`` event.
+
+        The returned Sas is in the :attr:`SasState.requested` state. Call
+        :meth:`accept_request` to obtain the ready response to send back.
+        Cross-signed cancellation (i.e. the request lists no supported
+        methods) is reflected as :attr:`canceled`.
+
+        Args:
+            own_user (str): The user id of our own user.
+            own_device (str): The device id of our own user.
+            own_fp_key (str): The fingerprint key of our own device that
+                will be verified by the other client.
+            other_olm_device (OlmDevice): The Olm device of the other
+                user that should be verified.
+            event (KeyVerificationRequest): The request event received
+                from the other device.
+
+        """
+        obj = cls(
+            own_user,
+            own_device,
+            own_fp_key,
+            other_olm_device,
+            event.transaction_id,
+        )
+        obj.we_started_it = False
+        obj.state = SasState.requested
+
+        if Sas._sas_method_v1 not in event.methods:
             obj.state = SasState.canceled
             obj.cancel_code, obj.cancel_reason = obj._unknown_method_error
 
@@ -468,7 +571,9 @@ class Sas(olm.Sas):
         if "decimal" in self.short_auth_string:
             sas_methods.append("decimal")
 
-        if self._mac_normal in self.mac_methods:
+        if self._mac_fixed in self.mac_methods:
+            self.chosen_mac_method = self._mac_fixed
+        elif self._mac_normal in self.mac_methods:
             self.chosen_mac_method = self._mac_normal
         else:
             self.chosen_mac_method = self._mac_old
@@ -526,11 +631,7 @@ class Sas(olm.Sas):
 
         key_id = f"ed25519:{self.own_device}"
 
-        assert self.chosen_mac_method
-        if self.chosen_mac_method == self._mac_normal:
-            calculate_mac = self.calculate_mac
-        elif self.chosen_mac_method == self._mac_old:
-            calculate_mac = self.calculate_mac_long_kdf
+        calculate_mac = self._calculate_mac_for_chosen_method()
 
         info = (
             "MATRIX_KEY_VERIFICATION_MAC"
@@ -554,6 +655,88 @@ class Sas(olm.Sas):
         )
 
         return message
+
+    def _calculate_mac_for_chosen_method(self):
+        """Return the libolm MAC function matching ``chosen_mac_method``.
+
+        The legacy ``hkdf-hmac-sha256`` ("normal") method is
+        :meth:`olm.Sas.calculate_mac`, but it carries a long-standing
+        base64-encoding bug; modern clients negotiate the
+        ``hkdf-hmac-sha256.v2`` ("fixed") variant which is
+        :meth:`olm.Sas.calculate_mac_fixed_base64`.
+
+        """
+        assert self.chosen_mac_method
+        if self.chosen_mac_method == self._mac_fixed:
+            return self.calculate_mac_fixed_base64
+        if self.chosen_mac_method == self._mac_normal:
+            return self.calculate_mac
+        if self.chosen_mac_method == self._mac_old:
+            return self.calculate_mac_long_kdf
+        raise ValueError(
+            f"Unknown MAC method {self.chosen_mac_method!r} — "
+            "this should have been rejected at accept time."
+        )
+
+    def accept_request(self) -> ToDeviceMessage:
+        """Create a ``m.key.verification.ready`` reply to a verification request.
+
+        Used in the modern flow after :meth:`from_key_verification_request`
+        produced an uncancelled SAS. The returned message advertises the
+        SAS verification method back to the initiator, who is then
+        expected to follow up with ``m.key.verification.start``.
+
+        Raises ``LocalProtocolError`` if this SAS was not created from a
+        request (legacy direct-start flow) or if it has been canceled.
+
+        """
+        if self.we_started_it:
+            raise LocalProtocolError(
+                "Verification was started by us, can't reply with ready."
+            )
+
+        if self.state == SasState.canceled:
+            raise LocalProtocolError(
+                "SAS verification was canceled, can't send ready message."
+            )
+
+        content = {
+            "from_device": self.own_device,
+            "methods": [self._sas_method_v1],
+            "transaction_id": self.transaction_id,
+        }
+
+        return ToDeviceMessage(
+            "m.key.verification.ready",
+            self.other_olm_device.user_id,
+            self.other_olm_device.id,
+            content,
+        )
+
+    def get_done(self) -> ToDeviceMessage:
+        """Create a ``m.key.verification.done`` to acknowledge success.
+
+        Used in the modern flow as the final step after the SAS exchange
+        has been confirmed on both sides. Refuses to emit ``done`` if the
+        SAS hasn't actually reached the verified state — otherwise we
+        would be telling the other device the keys were trusted before
+        they had been validated.
+
+        """
+        if not self.verified:
+            raise LocalProtocolError(
+                "Can't send done message before the SAS verification "
+                "has been confirmed."
+            )
+
+        content = {"transaction_id": self.transaction_id}
+
+        return ToDeviceMessage(
+            "m.key.verification.done",
+            self.other_olm_device.user_id,
+            self.other_olm_device.id,
+            content,
+        )
 
     def get_cancellation(self) -> ToDeviceMessage:
         """Create a dictionary containing our verification cancellation."""
@@ -682,12 +865,7 @@ class Sas(olm.Sas):
 
         key_ids = ",".join(sorted(event.mac.keys()))
 
-        assert self.chosen_mac_method
-
-        if self.chosen_mac_method == self._mac_normal:
-            calculate_mac = self.calculate_mac
-        elif self.chosen_mac_method == self._mac_old:
-            calculate_mac = self.calculate_mac_long_kdf
+        calculate_mac = self._calculate_mac_for_chosen_method()
 
         if event.keys != calculate_mac(key_ids, info + "KEY_IDS"):
             self.state = SasState.canceled

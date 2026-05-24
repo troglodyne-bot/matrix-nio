@@ -37,9 +37,12 @@ from ..events import (
     ForwardedRoomKeyEvent,
     KeyVerificationAccept,
     KeyVerificationCancel,
+    KeyVerificationDone,
     KeyVerificationEvent,
     KeyVerificationKey,
     KeyVerificationMac,
+    KeyVerificationReady,
+    KeyVerificationRequest,
     KeyVerificationStart,
     MegolmEvent,
     OlmEvent,
@@ -2065,10 +2068,67 @@ class Olm:
 
     def handle_key_verification(self, event: KeyVerificationEvent) -> None:
         """Receive key verification events."""
+        if isinstance(event, KeyVerificationRequest):
+            logger.info(
+                f"Received key verification request from {event.sender} {event.from_device} {event.transaction_id}"
+            )
+            try:
+                device = self.device_store[event.sender][event.from_device]
+            except KeyError:
+                logger.warning(
+                    f"Received key verification request from unknown device: {event.sender} {event.from_device}"
+                )
+                self.users_for_key_query.add(event.sender)
+                return
+
+            new_sas = Sas.from_key_verification_request(
+                self.user_id,
+                self.device_id,
+                self.account.identity_keys["ed25519"],
+                device,
+                event,
+            )
+
+            if new_sas.canceled:
+                logger.warning(
+                    f"Verification request from {event.sender} {event.from_device} "
+                    f"advertised no supported methods (got {event.methods!r})."
+                )
+                self.outgoing_to_device_messages.append(new_sas.get_cancellation())
+                return
+
+            old_sas = self.get_active_sas(event.sender, event.from_device)
+            if old_sas:
+                logger.info(
+                    "Found an active verification process for the same "
+                    "user/device combination, canceling the old one. "
+                    f"Old Sas: {event.sender} {event.from_device} {old_sas.transaction_id}"
+                )
+                old_sas.cancel()
+                self.outgoing_to_device_messages.append(old_sas.get_cancellation())
+
+            self.key_verifications[event.transaction_id] = new_sas
+            self.outgoing_to_device_messages.append(new_sas.accept_request())
+            return
+
         if isinstance(event, KeyVerificationStart):
             logger.info(
                 f"Received key verification start event from {event.sender} {event.from_device} {event.transaction_id}"
             )
+
+            pending = self.key_verifications.get(event.transaction_id)
+            if pending is not None and pending.state.name == "requested":
+                pending.absorb_key_verification_start(event)
+                if pending.canceled:
+                    logger.warning(
+                        f"Start event for {event.transaction_id} advertised "
+                        "no parameters in common — cancelling."
+                    )
+                    self.outgoing_to_device_messages.append(
+                        pending.get_cancellation()
+                    )
+                return
+
             try:
                 device = self.device_store[event.sender][event.from_device]
             except KeyError:
@@ -2184,3 +2244,22 @@ class Olm:
                     )
                     device = sas.other_olm_device
                     self.verify_device(device)
+                    self.outgoing_to_device_messages.append(sas.get_done())
+
+            elif isinstance(event, KeyVerificationReady):
+                logger.info(
+                    f"Received a key verification ready from {event.sender} "
+                    f"{sas.other_olm_device.id} {sas.transaction_id} (methods={event.methods!r})."
+                )
+                # Receiver only; the request initiator may now send Start.
+                # We are the receiver in the koan/bot path, so nothing to do
+                # here beyond logging — the matching start follows.
+
+            elif isinstance(event, KeyVerificationDone):
+                logger.info(
+                    f"Received a key verification done from {event.sender} "
+                    f"{sas.other_olm_device.id} {sas.transaction_id}."
+                )
+                # Both sides exchange done to confirm; if we've already
+                # marked the device verified above the done is purely
+                # informational.

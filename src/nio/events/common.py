@@ -137,3 +137,57 @@ class KeyVerificationCancelMixin:
 
     code: str = field()
     reason: str = field()
+
+
+@dataclass
+class KeyVerificationRequestMixin:
+    """Event proposing a key verification (modern request/ready flow).
+
+    Used as the first to-device event in the modern verification flow
+    introduced by the Matrix spec for SAS verification, replacing the
+    legacy "direct start" flow.
+
+    Attributes:
+        from_device (str): The device ID which is initiating the process.
+        methods (List[str]): The verification methods the sending device
+            supports (e.g. ``["m.sas.v1"]``).
+        timestamp (int): The unix epoch millisecond timestamp at which the
+            request was sent. Per the spec, requests older than 10 minutes
+            (or set in the future) should be ignored.
+
+    """
+
+    from_device: str = field()
+    methods: List[str] = field()
+    timestamp: int = field()
+
+
+@dataclass
+class KeyVerificationReadyMixin:
+    """Event accepting a key verification request (modern flow).
+
+    Sent by the responder in reply to a ``m.key.verification.request``,
+    announcing which of the proposed methods it supports.
+
+    Attributes:
+        from_device (str): The device ID which is responding to the request.
+        methods (List[str]): The subset of methods the responder supports.
+
+    """
+
+    from_device: str = field()
+    methods: List[str] = field()
+
+
+@dataclass
+class KeyVerificationDoneMixin:
+    """Event signaling the verification completed successfully.
+
+    Sent by both devices once the SAS exchange has been confirmed. Without
+    this final ack, modern Element clients leave the verification in an
+    incomplete state and do not mark the device as verified.
+
+    The event carries no extra payload beyond the transaction id inherited
+    from :class:`KeyVerificationEventMixin`.
+
+    """

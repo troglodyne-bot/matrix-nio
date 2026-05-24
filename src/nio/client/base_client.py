@@ -1435,6 +1435,11 @@ class Client:
 
         if sas.verified:
             self.verify_device(sas.other_olm_device)
+            # Modern flow: also queue the m.key.verification.done ack so
+            # Element completes the verification on its side. Without this,
+            # the verification stalls in "key sent" state.
+            if self.olm is not None:
+                self.olm.outgoing_to_device_messages.append(sas.get_done())
 
         return message
 

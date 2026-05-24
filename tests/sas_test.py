@@ -1206,3 +1206,196 @@ class TestModernFlow:
         alice = Sas(alice_id, alice_device_id, alice_keys["ed25519"], bob_device)
         with pytest.raises(LocalProtocolError):
             alice.get_done()
+
+
+class TestModernFlowOlmMachine:
+    """Integration tests for the modern flow at the OlmMachine layer.
+
+    These walk handle_key_verification end-to-end so the wiring between
+    received events and the outgoing_to_device_messages queue is exercised
+    just like a real Element session would drive it.
+    """
+
+    def _make_request_event(self, transaction_id="txn-int-001"):
+        from nio.events import KeyVerificationRequest
+
+        return KeyVerificationRequest.from_dict(
+            {
+                "type": "m.key.verification.request",
+                "sender": "@bob:example.org",
+                "content": {
+                    "from_device": "JLAFKJWSRS",
+                    "transaction_id": transaction_id,
+                    "methods": ["m.sas.v1"],
+                    "timestamp": 1700000000000,
+                },
+            }
+        )
+
+    def test_olm_machine_replies_to_request_with_ready(self, olm_machine):
+        """Receiving a verification request must queue a ready response in
+        outgoing_to_device_messages and register a SAS for the txn id.
+        """
+        olm_machine.outgoing_to_device_messages.clear()
+        request = self._make_request_event("txn-int-ready")
+
+        olm_machine.handle_key_verification(request)
+
+        assert request.transaction_id in olm_machine.key_verifications
+        sas = olm_machine.key_verifications[request.transaction_id]
+        assert not sas.canceled
+        assert sas.state == SasState.requested
+
+        assert len(olm_machine.outgoing_to_device_messages) == 1
+        ready = olm_machine.outgoing_to_device_messages[0]
+        assert ready.type == "m.key.verification.ready"
+        assert ready.content["from_device"] == olm_machine.device_id
+        assert ready.content["transaction_id"] == request.transaction_id
+
+    def test_olm_machine_cancels_request_with_no_supported_methods(
+        self, olm_machine
+    ):
+        from nio.events import KeyVerificationRequest
+
+        bad_request = KeyVerificationRequest.from_dict(
+            {
+                "type": "m.key.verification.request",
+                "sender": "@bob:example.org",
+                "content": {
+                    "from_device": "JLAFKJWSRS",
+                    "transaction_id": "txn-int-bad",
+                    "methods": ["m.qr_code.scan.v1"],
+                    "timestamp": 1700000000000,
+                },
+            }
+        )
+        olm_machine.outgoing_to_device_messages.clear()
+
+        olm_machine.handle_key_verification(bad_request)
+
+        assert len(olm_machine.outgoing_to_device_messages) == 1
+        msg = olm_machine.outgoing_to_device_messages[0]
+        assert msg.type == "m.key.verification.cancel"
+
+    def test_olm_machine_absorbs_start_into_existing_request_sas(
+        self, olm_machine
+    ):
+        """When Start arrives for a txn id we already created from a Request,
+        the SAS must transition in place rather than being replaced.
+        """
+        olm_machine.outgoing_to_device_messages.clear()
+        request = self._make_request_event("txn-int-absorb")
+        olm_machine.handle_key_verification(request)
+        sas_before = olm_machine.key_verifications[request.transaction_id]
+        olm_machine.outgoing_to_device_messages.clear()
+
+        # Build a Start that matches the request's txn id.
+        bob_sas = Sas(
+            "@bob:example.org",
+            "JLAFKJWSRS",
+            olm_machine.account.identity_keys["ed25519"],
+            sas_before.other_olm_device,
+            transaction_id=request.transaction_id,
+        )
+        start = {
+            "sender": "@bob:example.org",
+            "content": bob_sas.start_verification().content,
+        }
+        start_event = KeyVerificationStart.from_dict(start)
+
+        olm_machine.handle_key_verification(start_event)
+
+        # Same SAS object, now started.
+        sas_after = olm_machine.key_verifications[request.transaction_id]
+        assert sas_after is sas_before
+        assert sas_after.state == SasState.started
+        assert not sas_after.canceled
+        # No cancel/start replies should have been queued — the next outgoing
+        # message in the legacy flow is the Accept, sent by client.accept_key_verification.
+        for msg in olm_machine.outgoing_to_device_messages:
+            assert msg.type != "m.key.verification.cancel"
+
+    def test_olm_machine_emits_done_after_successful_mac(self, olm_machine):
+        """End-to-end: drive the legacy flow through to MAC and assert that
+        the m.key.verification.done message is queued once the SAS reaches
+        the verified state. This mimics a bot that auto-confirms the SAS
+        before receiving the peer's MAC (the koan E2EE bot's behaviour).
+        """
+        alice_olm_device = OlmDevice(
+            olm_machine.user_id,
+            olm_machine.device_id,
+            olm_machine.account.identity_keys,
+        )
+        bob_olm_device = olm_machine.device_store[bob_id][bob_device_id]
+        bob_sas = Sas(
+            bob_id,
+            bob_device_id,
+            bob_olm_device.ed25519,
+            alice_olm_device,
+        )
+
+        start = {
+            "sender": bob_id,
+            "content": bob_sas.start_verification().content,
+        }
+        olm_machine.handle_key_verification(KeyVerificationStart.from_dict(start))
+        alice_sas = olm_machine.key_verifications[bob_sas.transaction_id]
+
+        accept_msg = alice_sas.accept_verification()
+        bob_sas.receive_accept_event(
+            KeyVerificationAccept.from_dict(
+                {"sender": olm_machine.user_id, "content": accept_msg.content}
+            )
+        )
+
+        bob_key = {
+            "sender": bob_id,
+            "content": bob_sas.share_key().content,
+        }
+        olm_machine.handle_key_verification(KeyVerificationKey.from_dict(bob_key))
+        alice_key = {
+            "sender": olm_machine.user_id,
+            "content": alice_sas.share_key().content,
+        }
+        bob_sas.receive_key_event(KeyVerificationKey.from_dict(alice_key))
+
+        # Bot-style auto-accept on both ends, BEFORE the peer's MAC arrives.
+        alice_sas.accept_sas()
+        bob_sas.accept_sas()
+
+        olm_machine.outgoing_to_device_messages.clear()
+        bob_mac = {
+            "sender": bob_id,
+            "content": bob_sas.get_mac().content,
+        }
+        olm_machine.handle_key_verification(
+            KeyVerificationMac.from_dict(bob_mac)
+        )
+
+        assert alice_sas.verified
+        msg_types = [m.type for m in olm_machine.outgoing_to_device_messages]
+        assert "m.key.verification.done" in msg_types
+
+    def test_olm_machine_handles_done_event_silently(self, olm_machine):
+        """Receiving a done from the other side after we've already done our
+        bit must be a no-op (no cancellation, no extra queued messages).
+        """
+        from nio.events import KeyVerificationDone
+
+        # Stand up a SAS so the lookup succeeds.
+        request = self._make_request_event("txn-int-done")
+        olm_machine.handle_key_verification(request)
+        olm_machine.outgoing_to_device_messages.clear()
+
+        done = KeyVerificationDone.from_dict(
+            {
+                "type": "m.key.verification.done",
+                "sender": "@bob:example.org",
+                "content": {"transaction_id": request.transaction_id},
+            }
+        )
+        olm_machine.handle_key_verification(done)
+
+        assert olm_machine.outgoing_to_device_messages == []
+        # And the request-state SAS is still there, not canceled.
+        assert not olm_machine.key_verifications[request.transaction_id].canceled
