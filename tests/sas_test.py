@@ -1009,3 +1009,200 @@ class TestClass:
         bob_mac_event.keys = "fake_keys"
         olm_machine.handle_key_verification(bob_mac_event)
         assert alice_sas.verified
+
+
+class TestModernFlow:
+    """Tests for the modern (request/ready/done) key verification flow and
+    the MSC3783 fixed-base64 MAC method that modern Element clients require.
+
+    See https://github.com/matrix-nio/matrix-nio/issues/430 — without these
+    additions, matrix-nio's SAS verification cancels against modern Element
+    clients with "The expected key did not match the verified one".
+    """
+
+    def test_v2_mac_method_is_advertised(self):
+        """The start event must advertise hkdf-hmac-sha256.v2 so modern
+        Element will select it. Without it the MAC computed by libolm's
+        original hkdf-hmac-sha256 carries the long-standing base64 bug
+        that modern crypto rejects.
+        """
+        alice = Sas(alice_id, alice_device_id, alice_keys["ed25519"], bob_device)
+        start_content = alice.start_verification().content
+        assert "hkdf-hmac-sha256.v2" in start_content["message_authentication_codes"]
+
+    def test_v2_mac_method_is_chosen_when_offered(self):
+        """When the responder side accepts a start that advertises v2, it
+        must pick v2 in preference to the buggy v1 variant.
+        """
+        alice = Sas(alice_id, alice_device_id, alice_keys["ed25519"], bob_device)
+        start = {"sender": alice_id, "content": alice.start_verification().content}
+        start_event = KeyVerificationStart.from_dict(start)
+
+        bob = Sas.from_key_verification_start(
+            bob_id, bob_device_id, bob_keys["ed25519"], alice_device, start_event
+        )
+        accept_content = bob.accept_verification().content
+        assert accept_content["message_authentication_code"] == "hkdf-hmac-sha256.v2"
+
+    def test_v2_mac_roundtrip_uses_calculate_mac_fixed_base64(self):
+        """A full alice→bob MAC exchange must validate when both sides use
+        the v2 method. This is the bytes-on-the-wire test: bob receives
+        alice's MAC and verifies it.
+        """
+        alice = Sas(alice_id, alice_device_id, alice_keys["ed25519"], bob_device)
+        start = {"sender": alice_id, "content": alice.start_verification().content}
+        start_event = KeyVerificationStart.from_dict(start)
+
+        bob = Sas.from_key_verification_start(
+            bob_id, bob_device_id, bob_keys["ed25519"], alice_device, start_event
+        )
+
+        accept = {"sender": bob_id, "content": bob.accept_verification().content}
+        accept_event = KeyVerificationAccept.from_dict(accept)
+        alice.receive_accept_event(accept_event)
+        assert alice.chosen_mac_method == "hkdf-hmac-sha256.v2"
+
+        alice.set_their_pubkey(bob.pubkey)
+        bob.set_their_pubkey(alice.pubkey)
+        alice.state = SasState.key_received
+        bob.state = SasState.key_received
+
+        alice.accept_sas()
+        alice_mac = {"sender": alice_id, "content": alice.get_mac().content}
+        mac_event = KeyVerificationMac.from_dict(alice_mac)
+
+        bob.receive_mac_event(mac_event)
+        assert not bob.canceled
+        assert bob.state == SasState.mac_received
+        bob.accept_sas()
+        assert bob.verified
+
+    def test_request_event_parses(self):
+        """m.key.verification.request must surface as a KeyVerificationRequest
+        event, not the UnknownToDeviceEvent fallback. Without this, the modern
+        flow is invisible to library users.
+        """
+        from nio.events import KeyVerificationRequest
+        from nio.events.to_device import ToDeviceEvent
+
+        event_dict = {
+            "type": "m.key.verification.request",
+            "sender": bob_id,
+            "content": {
+                "from_device": bob_device_id,
+                "transaction_id": "txn-modern-001",
+                "methods": ["m.sas.v1"],
+                "timestamp": 1700000000000,
+            },
+        }
+        parsed = ToDeviceEvent.parse_event(event_dict)
+        assert isinstance(parsed, KeyVerificationRequest)
+        assert parsed.transaction_id == "txn-modern-001"
+        assert parsed.from_device == bob_device_id
+        assert parsed.methods == ["m.sas.v1"]
+
+    def test_ready_event_parses(self):
+        """m.key.verification.ready, sent by the responder in the modern
+        flow, must surface as a KeyVerificationReady event.
+        """
+        from nio.events import KeyVerificationReady
+        from nio.events.to_device import ToDeviceEvent
+
+        event_dict = {
+            "type": "m.key.verification.ready",
+            "sender": bob_id,
+            "content": {
+                "from_device": bob_device_id,
+                "transaction_id": "txn-modern-002",
+                "methods": ["m.sas.v1"],
+            },
+        }
+        parsed = ToDeviceEvent.parse_event(event_dict)
+        assert isinstance(parsed, KeyVerificationReady)
+        assert parsed.transaction_id == "txn-modern-002"
+        assert parsed.methods == ["m.sas.v1"]
+
+    def test_done_event_parses(self):
+        """m.key.verification.done — the final ack of the modern flow —
+        must surface as a KeyVerificationDone event. Without it both sides
+        cannot signal success and Element marks verification incomplete.
+        """
+        from nio.events import KeyVerificationDone
+        from nio.events.to_device import ToDeviceEvent
+
+        event_dict = {
+            "type": "m.key.verification.done",
+            "sender": bob_id,
+            "content": {"transaction_id": "txn-modern-003"},
+        }
+        parsed = ToDeviceEvent.parse_event(event_dict)
+        assert isinstance(parsed, KeyVerificationDone)
+        assert parsed.transaction_id == "txn-modern-003"
+
+    def test_sas_responds_to_request_with_ready(self):
+        """A Sas built from a verification request must be able to emit a
+        ready response advertising the SAS method.
+        """
+        from nio.events import KeyVerificationRequest
+
+        request_dict = {
+            "type": "m.key.verification.request",
+            "sender": alice_id,
+            "content": {
+                "from_device": alice_device_id,
+                "transaction_id": "txn-modern-004",
+                "methods": ["m.sas.v1", "m.qr_code.scan.v1"],
+                "timestamp": 1700000000000,
+            },
+        }
+        request_event = KeyVerificationRequest.from_dict(request_dict)
+
+        bob = Sas.from_key_verification_request(
+            bob_id, bob_device_id, bob_keys["ed25519"], alice_device, request_event
+        )
+        assert not bob.we_started_it
+        assert bob.transaction_id == "txn-modern-004"
+
+        ready_msg = bob.accept_request()
+        assert ready_msg.type == "m.key.verification.ready"
+        assert ready_msg.content["from_device"] == bob_device_id
+        assert ready_msg.content["transaction_id"] == "txn-modern-004"
+        assert "m.sas.v1" in ready_msg.content["methods"]
+
+    def test_sas_emits_done_after_verification(self):
+        """Once both sides have exchanged valid MACs and accepted the SAS,
+        the modern flow requires emitting m.key.verification.done.
+        """
+        alice = Sas(alice_id, alice_device_id, alice_keys["ed25519"], bob_device)
+        start = {"sender": alice_id, "content": alice.start_verification().content}
+        start_event = KeyVerificationStart.from_dict(start)
+        bob = Sas.from_key_verification_start(
+            bob_id, bob_device_id, bob_keys["ed25519"], alice_device, start_event
+        )
+        accept = {"sender": bob_id, "content": bob.accept_verification().content}
+        alice.receive_accept_event(KeyVerificationAccept.from_dict(accept))
+        alice.set_their_pubkey(bob.pubkey)
+        bob.set_their_pubkey(alice.pubkey)
+        alice.state = SasState.key_received
+        bob.state = SasState.key_received
+        alice.accept_sas()
+        bob.accept_sas()
+        bob.receive_mac_event(
+            KeyVerificationMac.from_dict(
+                {"sender": alice_id, "content": alice.get_mac().content}
+            )
+        )
+        assert bob.verified
+
+        done_msg = bob.get_done()
+        assert done_msg.type == "m.key.verification.done"
+        assert done_msg.content == {"transaction_id": bob.transaction_id}
+
+    def test_sas_get_done_rejects_unverified(self):
+        """get_done must refuse if the SAS hasn't actually verified — sending
+        done prematurely would tell Element the keys are trusted before any
+        MAC has been validated.
+        """
+        alice = Sas(alice_id, alice_device_id, alice_keys["ed25519"], bob_device)
+        with pytest.raises(LocalProtocolError):
+            alice.get_done()
